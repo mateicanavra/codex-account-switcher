@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('switch_account', Path(__file__).parents[1] / 'assets/switch_account.py')
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
+real_operation_lock = helper.operation_lock
 
 
 def record(user='user-one', workspace='workspace-one', **overrides):
@@ -109,6 +111,7 @@ class RunningSessionTests(unittest.TestCase):
         self.active = {'id': 'old-session', 'name': 'Example (Personal)'}
         self.running = True
         self.events = []
+        self.identity = helper.auth_identity(record())['identity']
         self.api = unittest.mock.Mock()
         self.api.request.side_effect = self.request
         for setting in (
@@ -116,12 +119,16 @@ class RunningSessionTests(unittest.TestCase):
             patch.object(helper, 'verify_target', return_value='laptop'),
             patch.object(helper, 'operation_lock', return_value=nullcontext()),
             patch.object(helper, 'api_server', return_value=nullcontext(self.api)),
+            patch.object(helper, 'read_saved_records', return_value={self.selected['id']: record()}),
         ):
             setting.start()
             self.addCleanup(setting.stop)
         self.reopen_patch = patch.object(helper, 'reopen_codex')
         self.reopen = self.reopen_patch.start()
         self.addCleanup(self.reopen_patch.stop)
+        read_writer = patch.object(helper, 'read_writer_identity', return_value=self.identity)
+        self.read_writer = read_writer.start()
+        self.addCleanup(read_writer.stop)
 
     def request(self, command, payload=None):
         self.events.append(command)
@@ -145,8 +152,9 @@ class RunningSessionTests(unittest.TestCase):
         self.fail('Unexpected API request: ' + command)
 
     def run_switch(self, **kwargs):
-        with redirect_stdout(io.StringIO()):
+        with redirect_stdout(io.StringIO()) as stdout:
             helper.operate('laptop', self.selected['id'], **kwargs)
+        return stdout.getvalue()
 
     def test_running_session_that_refuses_quit_is_switched_and_reopened(self):
         self.run_switch()
@@ -188,14 +196,93 @@ class RunningSessionTests(unittest.TestCase):
         self.assertNotIn('kill_codex_processes', self.events)
         self.assertNotIn('switch_account', self.events)
         self.reopen.assert_not_called()
+        self.read_writer.assert_not_called()
 
     def test_already_active_account_does_not_interrupt_running_sessions(self):
         self.active = self.selected
-        self.run_switch()
+        receipt = 'a' * 32
+        stdout = self.run_switch(receipt=receipt)
         self.assertTrue(self.running)
         self.assertNotIn('kill_codex_processes', self.events)
         self.assertNotIn('switch_account', self.events)
         self.reopen.assert_called_once_with()
+        self.read_writer.assert_called_once_with()
+        self.assertIn(helper.WORKSPACE_VERIFIED, stdout)
+        self.assertEqual(stdout.splitlines()[-1], 'workspace-receipt=' + receipt)
+
+    def test_reselect_detects_workspace_or_user_mismatch_without_switching(self):
+        self.active = self.selected
+        for user, workspace in [('user-one', 'previous-workspace'), ('other-user', 'workspace-one')]:
+            with self.subTest(user=user, workspace=workspace), redirect_stdout(io.StringIO()) as stdout:
+                self.read_writer.return_value = helper.workspace_identity(user, workspace)
+                with self.assertRaisesRegex(RuntimeError, 'workspace differs'):
+                    helper.operate('laptop', self.selected['id'], receipt='a' * 32)
+                self.assertNotIn(helper.WORKSPACE_VERIFIED, stdout.getvalue())
+                self.assertNotIn('workspace-receipt=', stdout.getvalue())
+        self.assertEqual(self.events, ['list_accounts', 'get_active_account_info', 'get_active_account_info'] * 2)
+        self.assertTrue(self.running)
+
+    def test_changed_saved_selection_cannot_certify_the_previous_request(self):
+        self.active = self.selected
+
+        def read_writer():
+            self.active = {'id': 'different-selection'}
+            return self.identity
+
+        self.read_writer.side_effect = read_writer
+        with redirect_stdout(io.StringIO()) as stdout:
+            with self.assertRaisesRegex(RuntimeError, 'selection changed during workspace verification'):
+                helper.operate('laptop', self.selected['id'], receipt='a' * 32)
+        self.assertNotIn(helper.WORKSPACE_VERIFIED, stdout.getvalue())
+        self.assertNotIn('workspace-receipt=', stdout.getvalue())
+
+    def test_switch_with_unavailable_writer_readback_reports_unknown(self):
+        self.read_writer.return_value = None
+        with redirect_stdout(io.StringIO()) as stdout:
+            with self.assertRaisesRegex(RuntimeError, 'workspace could not be verified'):
+                helper.operate('laptop', self.selected['id'], receipt='a' * 32)
+        self.assertEqual(self.active, self.selected)
+        self.assertIn('Saved account selection verified.', stdout.getvalue())
+        self.assertNotIn(helper.WORKSPACE_VERIFIED, stdout.getvalue())
+        self.assertNotIn('workspace-receipt=', stdout.getvalue())
+        self.reopen.assert_called_once_with()
+
+    def test_operation_lock_covers_the_readback(self):
+        self.active = self.selected
+        entering_readback = threading.Event()
+        release_readback = threading.Event()
+        errors = []
+
+        def read_writer():
+            entering_readback.set()
+            if not release_readback.wait(3):
+                raise AssertionError('The test did not release the writer readback.')
+            return self.identity
+
+        def first_request():
+            try:
+                helper.operate('laptop', self.selected['id'], receipt='a' * 32)
+            except Exception as error:
+                errors.append(error)
+
+        self.read_writer.side_effect = read_writer
+        with TemporaryDirectory() as home, patch.object(helper.Path, 'home', return_value=Path(home)), \
+             patch.object(helper, 'operation_lock', real_operation_lock), \
+             redirect_stdout(io.StringIO()) as stdout:
+            worker = threading.Thread(target=first_request)
+            worker.start()
+            try:
+                self.assertTrue(entering_readback.wait(3))
+                with self.assertRaisesRegex(RuntimeError, 'Another account switch is already running'):
+                    helper.operate('laptop', 'different-selection', receipt='b' * 32)
+            finally:
+                release_readback.set()
+                worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.events, ['list_accounts', 'get_active_account_info', 'get_active_account_info'])
+        self.assertIn('workspace-receipt=' + 'a' * 32, stdout.getvalue())
+        self.assertNotIn('workspace-receipt=' + 'b' * 32, stdout.getvalue())
 
 
 class AllDevicesTests(unittest.TestCase):
@@ -262,7 +349,34 @@ class AllDevicesTests(unittest.TestCase):
                 helper.operate_all(self.identity)
         self.assertIn('desktop: failed', output.getvalue())
         self.assertIn('laptop: Example (Personal)', output.getvalue())
-        self.assertNotIn('All configured Macs now use', output.getvalue())
+        self.assertNotIn('workspace verified on all', output.getvalue())
+
+    def test_worker_requires_a_receipt_for_this_request(self):
+        identity = self.snapshot['desktop'][0]['identity']
+        with patch.object(helper, 'machine_key', return_value='laptop'), \
+             patch.object(helper, 'ssh_command') as ssh:
+            for stale_output in ('Codex desktop is running.\n', helper.WORKSPACE_VERIFIED + '\nworkspace-receipt=' + 'b' * 32):
+                ssh.return_value = stale_output
+                with self.assertRaisesRegex(RuntimeError, 'workspace could not be verified'):
+                    helper.switch_target('desktop', self.snapshot['desktop'][0], identity)
+
+            def current_result(target, arguments, capture):
+                self.assertEqual(arguments[-2], '--workspace-receipt')
+                return helper.WORKSPACE_VERIFIED + '\nworkspace-receipt=' + arguments[-1] + '\n'
+
+            ssh.side_effect = current_result
+            self.assertEqual(helper.switch_target('desktop', self.snapshot['desktop'][0], identity),
+                             helper.WORKSPACE_VERIFIED)
+
+    def test_worker_reports_an_older_helper_without_echoing_the_receipt(self):
+        def legacy_helper(target, arguments, capture):
+            raise helper.RequestFailure('SSH request failed', stderr='unrecognized arguments: --workspace-receipt ' + arguments[-1])
+
+        with patch.object(helper, 'machine_key', return_value='laptop'), \
+             patch.object(helper, 'ssh_command', side_effect=legacy_helper):
+            with self.assertRaisesRegex(RuntimeError, 'Update the account helper') as failure:
+                helper.switch_target('desktop', self.snapshot['desktop'][0], self.identity)
+        self.assertNotIn('--workspace-receipt', str(failure.exception))
 
     def test_local_and_ssh_failures_preserve_both_output_streams(self):
         progress = 'Account switch verified.\n'
@@ -283,12 +397,15 @@ class AllDevicesTests(unittest.TestCase):
         for failed_target in ('laptop', 'desktop'):
             with self.subTest(failed_target=failed_target):
                 def run(command, **kwargs):
-                    target = command[-2] if command[0] == '/usr/bin/ssh' else command[-1]
+                    arguments = helper.shlex.split(command[-1]) if command[0] == '/usr/bin/ssh' else command
+                    target = arguments[arguments.index('--run-on') + 1]
                     if target == failed_target:
                         return helper.subprocess.CompletedProcess(
                             command, 1, stdout='Account switch verified.\n',
                             stderr='Error: The account changed, but Codex desktop reopening could not be verified.\n')
-                    return helper.subprocess.CompletedProcess(command, 0, stdout='Codex desktop is running.\n', stderr='')
+                    receipt = arguments[arguments.index('--workspace-receipt') + 1]
+                    return helper.subprocess.CompletedProcess(command, 0,
+                        stdout=helper.WORKSPACE_VERIFIED + '\nworkspace-receipt=' + receipt + '\n', stderr='')
                 outcome = io.StringIO()
                 with patch.object(helper, 'operation_lock', return_value=nullcontext()), \
                      patch.object(helper, 'gather_devices', return_value=self.snapshot), \
@@ -300,10 +417,10 @@ class AllDevicesTests(unittest.TestCase):
                 self.assertIn(failed_target + ': failed', text)
                 self.assertIn('Account switch verified.', text)
                 self.assertIn('The account changed, but Codex desktop reopening could not be verified.', text)
-                self.assertNotIn('All configured Macs now use', text)
+                self.assertNotIn('workspace verified on all', text)
                 for target in self.devices:
                     if target != failed_target:
-                        self.assertIn(target + ': Example (Personal) — Codex is running.', text)
+                        self.assertIn(target + ': Example (Personal) — ' + helper.WORKSPACE_VERIFIED, text)
 
     def test_identity_change_aborts_before_close_or_switch(self):
         api = unittest.mock.Mock()

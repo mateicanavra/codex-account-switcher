@@ -1,12 +1,14 @@
 # Codex Account Switcher
 
-Switch saved Codex accounts from Raycast on **This Mac**, a configured Mac over SSH, or **All** configured Macs. The extension closes Codex, switches and verifies the account, then reopens Codex on each selected Mac.
+Switch saved Codex accounts from Raycast on **This Mac**, a configured Mac over SSH, or **All** configured Macs. The extension switches the saved account, reopens Desktop, and checks the selected account and workspace against the running managed app server on each selected Mac.
 
 Light and dark icons follow Raycast’s appearance automatically.
 
 Accounts and their names come from Codex Switcher. Add or rename accounts there, then refresh the list in Raycast.
 
-Switching to a different account force closes Codex and its child processes, including running sessions, before changing the account. Running tasks are interrupted; you do not need to finish them or dismiss a quit dialog. The extension verifies that Codex has stopped, switches the account, and reopens Codex. Selecting the already active account leaves its running sessions alone.
+Switching to a different account force closes Codex and its child processes, including running sessions, before changing the account. Running tasks in those processes are interrupted. Selecting the already active account leaves its running sessions alone and still checks the managed app server.
+
+The check reports whether the running app server matches the selected account and workspace. A mismatch means the app server is using a different account or workspace. An unknown result means the helper could not get a complete workspace readback, for example because the server is unavailable. Either outcome can follow a successful saved-account change. The workspace check does not restart or switch the managed app server. It checks the shared app server, while the separately running Desktop app is only checked for launch.
 
 ## Install on this Mac
 
@@ -96,7 +98,7 @@ Keep device configuration private at the path above; it is ignored by Git. Rayca
 
 **All** requires at least two configured Macs and affects only that configured set. It lists accounts present everywhere, matched by ChatGPT user and workspace identifiers rather than account names. Credentials stay on each Mac; identifiers are derived locally.
 
-The extension checks every target's reachability, machine identity, and account availability before any switch starts. After these checks pass, Macs switch concurrently. Runtime failures can leave some switched and others unchanged; Raycast reports each result. Fix the affected Mac, refresh, and retry.
+The extension checks every target's reachability, machine identity, and account availability before any switch starts. After these checks pass, Macs switch concurrently. Raycast reports the result for each Mac and reports success only when every managed app server verifies the requested workspace. Use the same release of the account helper on each Mac.
 
 For duplicate sessions of the same account and workspace, the extension preserves the active session when possible, otherwise choosing the freshest consistently.
 
@@ -112,6 +114,8 @@ For duplicate sessions of the same account and workspace, the extension preserve
 | An account is absent from All | Save that ChatGPT account and workspace on every configured Mac, then refresh. |
 | Codex cannot be force closed | Check permissions and any macOS administrator prompt on that Mac. Its account stays unchanged if closing fails. |
 | Codex cannot reopen | Open Codex manually. Check its installation and any macOS permission prompt. |
+| Managed app server workspace differs | The saved selection and managed app server disagree. Check the managed app server on that Mac before resuming work that depends on the selection. |
+| Managed app server workspace could not be verified | Check that the managed app server is running and supports workspace readback. If the result asks for a helper update, run setup for that Mac again. |
 
 ## Development and sharing
 

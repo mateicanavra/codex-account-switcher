@@ -78,15 +78,15 @@ async function invoke(args: string[]) {
 
 function resultMarkdown(result: RunResult): string {
   const lines = [
-    `# ${result.succeeded ? "Account switch completed" : "Account switch needs attention"}`,
+    `# ${result.succeeded ? "Managed app server workspace verified" : "Account switch needs attention"}`,
     `Target: ${result.targetName}`,
-    `Account: ${result.accountName}`,
+    `Requested account: ${result.accountName}`,
   ];
   for (const [label, value] of [["Result", result.stdout], ["Details", result.stderr]]) {
     if (value) lines.push(`## ${label}\n\n${value.split("\n").map((line) => `    ${line}`).join("\n")}`);
   }
   if (!result.stdout && !result.stderr) {
-    lines.push(result.succeeded ? "The helper completed successfully." : "The helper could not finish. Check the connection and refresh before trying again.");
+    lines.push("The helper could not finish. Check the connection and refresh before trying again.");
   }
   return lines.join("\n\n");
 }
@@ -155,7 +155,19 @@ export default function Command() {
       let result: RunResult;
       try {
         const response = await invoke([runTarget, runTarget === "all" ? "--identity" : "--account-id", account.id]);
-        result = { targetName: runTargetName, accountName, succeeded: true, stdout: response.stdout.trim(), stderr: response.stderr.trim() };
+        const stdout = response.stdout.trim();
+        const verification = runTarget === "all"
+          ? "Managed app server workspace verified on all configured Macs."
+          : "Managed app server workspace verified.";
+        const succeeded = stdout.split("\n").at(-1) === verification;
+        const stderr = response.stderr.trim();
+        result = {
+          targetName: runTargetName,
+          accountName,
+          succeeded,
+          stdout,
+          stderr: succeeded ? stderr : [stderr, "Managed app server workspace verification is unknown."].filter(Boolean).join("\n"),
+        };
       } catch (failure) {
         result = { targetName: runTargetName, accountName, succeeded: false, ...output(failure) };
       }
@@ -164,8 +176,8 @@ export default function Command() {
       try {
         if (toast) {
           toast.style = result.succeeded ? Toast.Style.Success : Toast.Style.Failure;
-          toast.title = result.succeeded ? `Codex is running on ${runTargetName}` : "Account switch needs attention";
-          toast.message = result.succeeded ? accountName : "Open View Last Result for device outcomes.";
+          toast.title = result.succeeded ? "Managed workspace verified" : "Account switch needs attention";
+          toast.message = result.succeeded ? `${accountName} · ${runTargetName}` : "Open View Last Result for device outcomes.";
         }
       } catch {
         // The result remains available even if Raycast has dismissed the toast.
@@ -208,8 +220,8 @@ export default function Command() {
           subtitle={machine === "all" ? `Available on all ${account.device_count ?? devices.length} devices` : undefined}
           icon={account.is_active ? Icon.CheckCircle : Icon.Person}
           accessories={machine === "all"
-            ? [{ tag: `Active on ${account.active_count ?? (account.is_active ? account.device_count ?? devices.length : 0)} of ${account.device_count ?? devices.length}` }]
-            : account.is_active ? [{ tag: "Active" }] : []}
+            ? [{ tag: `Saved selection on ${account.active_count ?? (account.is_active ? account.device_count ?? devices.length : 0)} of ${account.device_count ?? devices.length}` }]
+            : account.is_active ? [{ tag: "Saved selection" }] : []}
           actions={<ActionPanel>
             <Action title={machine === "all" ? "Switch and Reopen Codex on All Devices" : "Switch and Reopen Codex"} icon={Icon.ArrowClockwise} onAction={() => switchAccount(account)} />
             {resultAction}

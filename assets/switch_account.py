@@ -14,6 +14,8 @@ import re
 import shlex
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -22,6 +24,9 @@ import urllib.request
 
 SCRIPT = '/Users/Shared/Codex Account Switcher/switch-codex-account.py'
 SERVER = '/Applications/Codex Switcher.app/Contents/MacOS/codex-web'
+WORKSPACE_VERIFIED = 'Managed app server workspace verified.'
+WORKSPACE_UNKNOWN = 'Managed app server workspace could not be verified.'
+WRITER_CHECK_TIMEOUT = 8
 CONFIG = Path(os.environ.get('CODEX_ACCOUNT_SWITCHER_CONFIG',
                              str(Path.home() / '.config/codex-account-switcher/devices.json')))
 MACHINES = {}
@@ -162,6 +167,13 @@ def read_saved_records():
             time.sleep(0.1)
 
 
+def workspace_identity(user, workspace):
+    if not all(isinstance(value, str) and value for value in (user, workspace)):
+        return None
+    canonical = json.dumps(['chatgpt-user-workspace-v1', user, workspace], separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def auth_identity(record):
     """Return opaque user+workspace identity, never a credential or raw claim ID."""
     auth = record.get('auth_data') or {}
@@ -176,17 +188,132 @@ def auth_identity(record):
         details = claims.get('https://api.openai.com/auth') or {}
         user = details.get('chatgpt_user_id') or details.get('user_id')
         workspace = details.get('chatgpt_account_id')
-        if not all(isinstance(value, str) and value for value in (user, workspace)):
-            return None
         if auth.get('account_id') and auth['account_id'] != workspace:
             return None
         # The opaque OpenAI IDs survive token rotation, display-name and issuer changes.
-        canonical = json.dumps(['chatgpt-user-workspace-v1', user, workspace], separators=(',', ':'))
-        fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
+        fingerprint = workspace_identity(user, workspace)
+        if not fingerprint:
+            return None
         expiry = claims.get('exp')
         expiry = expiry if isinstance(expiry, int) and not isinstance(expiry, bool) else 0
         return {'identity': fingerprint, 'token_expiry': expiry}
     except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+class AppServerConnection:
+    """The small WebSocket subset used by the local Codex control socket."""
+
+    def __init__(self, channel, deadline):
+        self.channel = channel
+        self.deadline = deadline
+        self.pending = bytearray()
+
+    def set_timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        self.channel.settimeout(remaining)
+
+    def receive(self):
+        self.set_timeout()
+        data = self.channel.recv(4096)
+        if not data:
+            raise EOFError()
+        self.pending.extend(data)
+
+    def read(self, size):
+        while len(self.pending) < size:
+            self.receive()
+        data = bytes(self.pending[:size])
+        del self.pending[:size]
+        return data
+
+    def upgrade(self):
+        key = base64.b64encode(os.urandom(16))
+        self.set_timeout()
+        self.channel.sendall(b'GET /rpc HTTP/1.1\r\nHost: localhost\r\n'
+                             b'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                             b'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ' + key + b'\r\n\r\n')
+        while b'\r\n\r\n' not in self.pending:
+            if len(self.pending) > 8192:
+                raise ValueError('Invalid app-server upgrade')
+            self.receive()
+        end = self.pending.index(b'\r\n\r\n') + 4
+        if end > 8192:
+            raise ValueError('Invalid app-server upgrade')
+        response = self.read(end).split(b'\r\n')
+        headers = dict((name.lower(), value.strip()) for name, value in
+                       (line.split(b':', 1) for line in response[1:] if line))
+        accept = base64.b64encode(hashlib.sha1(key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+        if (response[0].split()[:2] != [b'HTTP/1.1', b'101']
+                or headers.get(b'sec-websocket-accept') != accept
+                or headers.get(b'upgrade', b'').lower() != b'websocket'
+                or b'upgrade' not in headers.get(b'connection', b'').lower().replace(b' ', b'').split(b',')):
+            raise ValueError('Invalid app-server upgrade')
+
+    def send_frame(self, opcode, data):
+        size = len(data)
+        length = bytes([0x80 | size]) if size < 126 else b'\xfe' + struct.pack('!H', size)
+        mask = os.urandom(4)
+        self.set_timeout()
+        self.channel.sendall(bytes([0x80 | opcode]) + length + mask
+                             + bytes(value ^ mask[index % 4] for index, value in enumerate(data)))
+
+    def send(self, message):
+        self.send_frame(1, json.dumps(message).encode())
+
+    def reply(self, request_id):
+        while True:
+            self.set_timeout()
+            first, length = self.read(2)
+            # Codex sends complete, uncompressed text frames on this connection.
+            if first not in (0x81, 0x89, 0x8a) or length & 0x80:
+                raise ValueError('Unsupported app-server frame')
+            if length == 126:
+                length = struct.unpack('!H', self.read(2))[0]
+            elif length == 127:
+                length = struct.unpack('!Q', self.read(8))[0]
+            if length > 256 * 1024 or (first != 0x81 and length > 125):
+                raise ValueError('App-server frame is too large')
+            data = self.read(length)
+            if first == 0x89:
+                self.send_frame(0x0a, data)
+            elif first == 0x81:
+                message = json.loads(data)
+                if (isinstance(message, dict) and type(message.get('id')) is int
+                        and message['id'] == request_id and 'method' not in message):
+                    if 'error' in message:
+                        raise ValueError('App-server request failed')
+                    return message['result']
+
+
+def read_writer_identity():
+    """Read the effective ChatGPT route of the running shared app server."""
+    # The Switcher writes to the default Codex home. Query that same home's socket.
+    try:
+        path = (Path.home() / '.codex/app-server-control/app-server-control.sock').resolve(strict=True)
+        endpoint, parent = path.stat(), path.parent.stat()
+        if (not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != os.geteuid()
+                or parent.st_uid != os.geteuid() or parent.st_mode & 0o022):
+            return None
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            connection = AppServerConnection(channel, time.monotonic() + WRITER_CHECK_TIMEOUT)
+            connection.set_timeout()
+            channel.connect(str(path))
+            connection.upgrade()
+            connection.send({'id': 1, 'method': 'initialize',
+                             'params': {'clientInfo': {'name': 'codex-account-switcher', 'version': '1'},
+                                        'capabilities': {'experimentalApi': True}}})
+            connection.reply(1)
+            connection.send({'method': 'initialized'})
+            connection.send({'id': 2, 'method': 'account/read', 'params': {'refreshToken': False}})
+            account = connection.reply(2)
+            if (account.get('account') or {}).get('type') != 'chatgpt':
+                return None
+            routing = account.get('workspaceRouting') or {}
+            return workspace_identity(account.get('userId'), routing.get('chatgptAccountId'))
+    except (OSError, EOFError, ValueError, KeyError, AttributeError, RuntimeError):
         return None
 
 
@@ -235,16 +362,16 @@ def reopen_codex():
     raise RuntimeError('The account changed, but Codex desktop reopening could not be verified.')
 
 
-def operate(expected, account_id, check_only=False, expect_identity=None):
+def operate(expected, account_id, check_only=False, expect_identity=None, receipt=None):
     actual = verify_target(expected)
     label = MACHINES[actual]['name']
     print('Verified target: %s' % label, flush=True)
     with operation_lock('operation'), api_server() as api:
         selected = select_account(api.request('list_accounts'), account_id)
-        if expect_identity:
-            identity = auth_identity(read_saved_records().get(selected['id'], {}))
-            if not identity or identity['identity'] != expect_identity:
-                raise RuntimeError('Account identity changed after preflight. No account changes made.')
+        selected_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
+        selected_identity = selected_record.get('identity')
+        if expect_identity and selected_identity != expect_identity:
+            raise RuntimeError('Account identity changed after preflight. No account changes made.')
         active = api.request('get_active_account_info')
         print('Selected account: %s' % selected['name'], flush=True)
         if check_only:
@@ -270,16 +397,28 @@ def operate(expected, account_id, check_only=False, expect_identity=None):
                 verified = api.request('get_active_account_info')
                 if not verified or verified['id'] != selected['id']:
                     raise RuntimeError('The requested active account could not be verified.')
-                if expect_identity:
+                if selected_identity:
                     identity = auth_identity(read_saved_records().get(selected['id'], {}))
-                    if not identity or identity['identity'] != expect_identity:
+                    if not identity or identity['identity'] != selected_identity:
                         raise RuntimeError('The switched account identity could not be verified.')
-                print('Account switch verified.', flush=True)
+                print('Saved account selection verified.', flush=True)
             else:
                 print('Requested account is already active.', flush=True)
             reopen_codex()
             reopened = True
             print('Codex desktop is running on %s.' % label, flush=True)
+            writer_identity = read_writer_identity()
+            current = api.request('get_active_account_info')
+            if not current or current['id'] != selected['id']:
+                raise RuntimeError('Saved account selection changed during workspace verification.')
+            current_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
+            if not selected_identity or not writer_identity or current_record.get('identity') != selected_identity:
+                raise RuntimeError(WORKSPACE_UNKNOWN)
+            if writer_identity != selected_identity:
+                raise RuntimeError('Managed app server workspace differs from the selected account.')
+            print(WORKSPACE_VERIFIED, flush=True)
+            if receipt:
+                print('workspace-receipt=' + receipt, flush=True)
         finally:
             if closed and not reopened:
                 try:
@@ -375,13 +514,31 @@ def all_plan(snapshot, identity):
 
 def switch_target(target, selected, identity):
     arguments = ['--account-id', selected['id'], '--expect-identity', identity]
-    if target == machine_key():
-        result = subprocess.run(['/usr/bin/python3', SCRIPT, 'local', *arguments, '--run-on', target],
-                                capture_output=True, text=True)
-        if result.returncode:
-            raise RequestFailure('Switch could not finish.', result.stdout, result.stderr)
-        return result.stdout
-    return ssh_command(target, arguments, capture=True)
+    return switch_worker(target, arguments)
+
+
+def switch_worker(target, arguments):
+    receipt = os.urandom(16).hex()
+    arguments = [*arguments, '--workspace-receipt', receipt]
+    try:
+        if target == machine_key():
+            result = subprocess.run(['/usr/bin/python3', SCRIPT, 'local', *arguments, '--run-on', target],
+                                    capture_output=True, text=True)
+            if result.returncode:
+                raise RequestFailure('Switch could not finish.', result.stdout, result.stderr)
+            stdout = result.stdout
+        else:
+            stdout = ssh_command(target, arguments, capture=True)
+    except RequestFailure as error:
+        # The previous helper exits in the argument parser before it can switch.
+        if error.stderr.rstrip().endswith('unrecognized arguments: --workspace-receipt ' + receipt):
+            raise RuntimeError(WORKSPACE_UNKNOWN + ' Update the account helper on the target Mac.') from None
+        raise
+    # Require a receipt bound to this request, including across SSH and mixed helper versions.
+    progress, _, last_line = stdout.rstrip('\n').rpartition('\n')
+    if last_line != 'workspace-receipt=' + receipt or progress.splitlines()[-1:] != [WORKSPACE_VERIFIED]:
+        raise RuntimeError(WORKSPACE_UNKNOWN)
+    return progress
 
 
 def operate_all(identity, check_only=False):
@@ -401,14 +558,14 @@ def operate_all(identity, check_only=False):
                 key = pending[future]
                 try:
                     future.result()
-                    print('%s: %s — Codex is running.' % (MACHINES[key]['name'], selected[key]['name']), flush=True)
+                    print('%s: %s — %s' % (MACHINES[key]['name'], selected[key]['name'], WORKSPACE_VERIFIED), flush=True)
                 except Exception as error:
                     failures.append(MACHINES[key]['name'])
                     print('%s: failed — %s' % (MACHINES[key]['name'], error), flush=True)
         if failures:
             raise RuntimeError('Some devices could not finish: %s. See the per-device results above.'
                                % ', '.join(failures))
-        print('All configured Macs now use the selected ChatGPT account and workspace.', flush=True)
+        print('Managed app server workspace verified on all configured Macs.', flush=True)
 
 
 def main():
@@ -419,12 +576,15 @@ def main():
     parser.add_argument('--identity')
     parser.add_argument('--expect-identity')
     parser.add_argument('--run-on')
+    parser.add_argument('--workspace-receipt', help=argparse.SUPPRESS)
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--devices', action='store_true')
     parser.add_argument('--identify', action='store_true')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--rename')
     args = parser.parse_args()
+    if args.workspace_receipt and (not args.run_on or not re.fullmatch(r'[0-9a-f]{32}', args.workspace_receipt)):
+        parser.error('Invalid workspace receipt request.')
     if args.identify:
         print(json.dumps({'identity': hardware_identity(), 'hostname': socket.gethostname()}))
         return
@@ -442,7 +602,7 @@ def main():
         elif args.rename:
             rename_account(args.run_on, args.account_id, args.rename)
         elif args.account_id:
-            operate(args.run_on, args.account_id, args.check, args.expect_identity)
+            operate(args.run_on, args.account_id, args.check, args.expect_identity, args.workspace_receipt)
         else:
             raise RuntimeError('No account selected; no account changes made.')
         return
@@ -475,7 +635,10 @@ def main():
         arguments.append('--check')
     if args.rename:
         arguments += ['--rename', args.rename]
-    ssh_command(target, arguments)
+    if args.check or args.rename:
+        ssh_command(target, arguments)
+    else:
+        print(switch_worker(target, arguments), flush=True)
 
 
 if __name__ == '__main__':
