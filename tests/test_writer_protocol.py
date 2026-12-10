@@ -5,11 +5,13 @@ from http.client import parse_headers
 import importlib.util
 import json
 from pathlib import Path
+import select
 import socket
 import struct
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location('switch_account', Path(__file__).parents[1] / 'assets/switch_account.py')
@@ -35,11 +37,25 @@ def frame(payload):
 
 
 class WriterProtocolTests(unittest.TestCase):
-    def probe(self, respond, valid_upgrade=True, timeout=1):
+    def probe(self, respond, valid_upgrade=True, timeout=1, *, peer_proofs=None):
+        account_read_received = Event()
+        check_peer = Mock(return_value=(124, 1), side_effect=peer_proofs)
+        bound_channels = []
+
+        def verify_peer(channel, peer_home):
+            self.assertEqual(Path(peer_home).resolve(), (home / '.codex').resolve())
+            self.assertEqual(Path(channel.getpeername()).resolve(), path.resolve())
+            self.assertEqual(account_read_received.is_set(), bool(bound_channels))
+            bound_channels.append(channel)
+            return check_peer()
+
         def serve(listener):
             channel, _ = listener.accept()
             with channel, channel.makefile('rb') as stream:
                 channel.settimeout(3)
+                if peer_proofs and isinstance(peer_proofs[0], Exception):
+                    self.assertEqual(stream.read(1), b'', 'An unverified peer received protocol traffic')
+                    return
                 self.assertEqual(stream.readline().split()[::2], [b'GET', b'HTTP/1.1'])
                 headers = parse_headers(stream)
                 self.assertEqual(headers['Upgrade'].lower(), 'websocket')
@@ -59,6 +75,7 @@ class WriterProtocolTests(unittest.TestCase):
                     request = read_request(stream)
                     self.assertEqual(request['method'], 'account/read')
                     self.assertEqual(request['params'], {'refreshToken': False})
+                    account_read_received.set()
                     respond(channel, request['id'])
                 self.assertEqual(stream.read(1), b'', 'Unexpected additional traffic to the writer')
 
@@ -70,10 +87,16 @@ class WriterProtocolTests(unittest.TestCase):
             listener.listen(1)
             listener.settimeout(3)
             with ThreadPoolExecutor(max_workers=1) as pool, patch.object(Path, 'home', return_value=home), \
-                 patch.object(helper, 'WRITER_CHECK_TIMEOUT', timeout):
+                 patch.object(helper, 'WRITER_CHECK_TIMEOUT', timeout), \
+                 patch.object(helper, 'managed_peer_identity', side_effect=verify_peer):
                 server = pool.submit(serve, listener)
                 result = helper.read_writer_identity()
                 server.result(timeout=4)
+                self.assertFalse(select.select([listener], [], [], 0)[0], 'The probe opened a second connection')
+                if result is not None or peer_proofs is not None:
+                    self.assertEqual(len(bound_channels), len(peer_proofs) if peer_proofs is not None else 2)
+                if len(bound_channels) == 2:
+                    self.assertIs(bound_channels[0], bound_channels[1])
                 return result
 
     def test_reads_exact_user_and_effective_workspace_from_running_socket(self):
@@ -84,6 +107,19 @@ class WriterProtocolTests(unittest.TestCase):
                             frame(json.dumps({'id': request_id, 'result': account}).encode()))
 
         self.assertEqual(self.probe(respond), helper.workspace_identity('user-one', 'workspace-two'))
+
+    def test_unmanaged_peer_is_rejected_before_the_handshake(self):
+        for error in (ValueError('Peer is not the managed writer'), OSError('Cannot identify peer')):
+            with self.subTest(error=error):
+                self.assertIsNone(self.probe(None, peer_proofs=(error,)))
+
+    def test_changed_peer_proof_disqualifies_valid_account_reply(self):
+        def respond(channel, request_id):
+            account = {'account': {'type': 'chatgpt'}, 'userId': 'user-one',
+                       'workspaceRouting': {'chatgptAccountId': 'workspace-two'}}
+            channel.sendall(frame(json.dumps({'id': request_id, 'result': account}).encode()))
+
+        self.assertIsNone(self.probe(respond, peer_proofs=((124, 1), (124, 2))))
 
     def test_incomplete_or_malformed_account_reply_is_unknown(self):
         chatgpt = {'type': 'chatgpt'}
