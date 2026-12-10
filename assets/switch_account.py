@@ -30,6 +30,7 @@ WORKSPACE_UNKNOWN = 'Managed app server workspace could not be verified.'
 WORKSPACE_MISMATCH = 'Managed app server workspace differs from the selected account.'
 WRITER_CHECK_TIMEOUT = 8
 SELECTION_STATE_DIR = Path('.local/share/codex-account-switch')
+CHATGPT_AUTH_TYPES = ('chat_g_p_t', 'chat_gpt', 'chatgpt', 'chat_g_pt')
 CONFIG = Path(os.environ.get('CODEX_ACCOUNT_SWITCHER_CONFIG',
                              str(Path.home() / '.config/codex-account-switcher/devices.json')))
 MACHINES = {}
@@ -219,8 +220,8 @@ def workspace_identity(user, workspace):
 
 def auth_identity(record):
     """Return opaque user+workspace identity, never a credential or raw claim ID."""
-    auth = record.get('auth_data') or {}
-    if auth.get('type') != 'chat_g_p_t':
+    auth = record.get('auth_data')
+    if not isinstance(auth, dict) or auth.get('type') not in CHATGPT_AUTH_TYPES:
         return None
     try:
         token = auth.get('id_token') or ''
@@ -444,10 +445,16 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
     print('Verified target: %s' % label, flush=True)
     with operation_lock('operation'), api_server() as api:
         selected = select_account(api.request('list_accounts'), account_id)
-        selected_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
-        selected_identity = selected_record.get('identity')
+        selected_record = read_saved_records().get(selected['id'], {})
+        identity = auth_identity(selected_record)
+        selected_identity = identity['identity'] if identity else None
         if expect_identity and selected_identity != expect_identity:
             raise RuntimeError('Account identity changed after preflight. No account changes made.')
+        if not selected_identity:
+            auth = selected_record.get('auth_data')
+            if isinstance(auth, dict) and auth.get('type') == 'api_key':
+                raise RuntimeError('Use Codex Switcher directly for API-key accounts.')
+            raise RuntimeError('The selected ChatGPT account and workspace could not be verified. No account changes made.')
         active = api.request('get_active_account_info')
         print('Selected account: %s' % selected['name'], flush=True)
         if check_only:
@@ -475,12 +482,11 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
             verified = api.request('get_active_account_info')
             if not verified or verified['id'] != selected['id']:
                 raise RuntimeError('The requested active account could not be verified.')
-            if selected_identity:
-                identity = auth_identity(read_saved_records().get(selected['id'], {}))
-                if not identity or identity['identity'] != selected_identity:
-                    raise RuntimeError('The switched account identity could not be verified.')
-                intent['saved_selection_verified'] = True
-                write_selection_intent(intent_path, intent)
+            identity = auth_identity(read_saved_records().get(selected['id'], {}))
+            if not identity or identity['identity'] != selected_identity:
+                raise RuntimeError('The switched account identity could not be verified.')
+            intent['saved_selection_verified'] = True
+            write_selection_intent(intent_path, intent)
             print('Saved account selection verified.', flush=True)
             reopen_codex()
             reopened = True
@@ -501,7 +507,7 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
             if not current or current['id'] != selected['id']:
                 raise RuntimeError('Saved account selection changed during workspace verification.')
             current_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
-            if not selected_identity or current_record.get('identity') != selected_identity:
+            if current_record.get('identity') != selected_identity:
                 raise RuntimeError(WORKSPACE_UNKNOWN)
             if json.loads(intent_path.read_text()) != intent:
                 raise RuntimeError('The workspace selection intent changed during verification.')

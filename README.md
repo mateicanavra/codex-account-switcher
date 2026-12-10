@@ -6,6 +6,8 @@ Light and dark icons follow Raycast’s appearance automatically.
 
 Accounts and their names come from Codex Switcher. Add or rename accounts there, then refresh the list in Raycast.
 
+This Raycast command requires a saved ChatGPT account with a verifiable workspace. Use the native Codex Switcher app for API-key accounts.
+
 Switching to a different account force closes Codex and its child processes, including running sessions, before changing the account. Running tasks in those processes are interrupted. Selecting the already active account leaves its running sessions alone and still checks the managed app server.
 
 The check reports whether the running app server matches the selected account and workspace. A mismatch means the app server is using a different account or workspace. An unknown result means the helper could not get a complete workspace readback, for example because the server is unavailable. Either outcome can follow a successful saved-account change. The workspace check does not restart or switch the managed app server. It checks the shared app server, while the separately running Desktop app is only checked for launch.

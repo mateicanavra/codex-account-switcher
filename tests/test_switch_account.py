@@ -64,6 +64,14 @@ class IdentityTests(unittest.TestCase):
         value['auth_data']['id_token'] = 'not-a-jwt'
         self.assertIsNone(helper.auth_identity(value))
 
+    def test_legacy_chatgpt_type_aliases_match_current_type(self):
+        value = record()
+        expected = helper.auth_identity(value)
+        for spelling in ('chat_gpt', 'chatgpt', 'chat_g_pt'):
+            with self.subTest(spelling=spelling):
+                value['auth_data']['type'] = spelling
+                self.assertEqual(helper.auth_identity(value), expected)
+
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
@@ -286,17 +294,40 @@ class RunningSessionTests(unittest.TestCase):
         self.assertTrue(self.intent()['saved_selection_verified'])
         self.read_writer.assert_not_called()
 
-    def test_unidentifiable_new_selection_supersedes_previous_identity(self):
+    def test_unidentifiable_selection_leaves_previous_intent_and_native_state_alone(self):
         self.active = self.selected
         self.run_switch()
         old = self.intent()
-        with patch.object(helper, 'read_saved_records', return_value={}):
-            with self.assertRaisesRegex(RuntimeError, 'workspace could not be verified'):
+        invalid_records = [{}, {self.selected['id']: record(workspace=None)},
+                           {self.selected['id']: record(auth_data='invalid')}]
+        for active in (self.selected, {'id': 'old-session'}):
+            self.active = active
+            for records in invalid_records:
+                for check_only in (False, True):
+                    with self.subTest(active=active['id'], check_only=check_only, records=records), \
+                         patch.object(helper, 'read_saved_records', return_value=records):
+                        self.events.clear()
+                        self.reopen.reset_mock()
+                        self.read_writer.reset_mock()
+                        repair = unittest.mock.Mock()
+                        with self.assertRaisesRegex(RuntimeError, 'workspace could not be verified'):
+                            self.run_switch(check_only=check_only, repair=repair)
+                        self.assertEqual(self.events, ['list_accounts'])
+                        self.assertEqual(self.intent(), old)
+                        self.assertEqual(self.active, active)
+                        self.reopen.assert_not_called()
+                        self.read_writer.assert_not_called()
+                        repair.assert_not_called()
+
+    def test_api_key_account_is_directed_to_the_native_switcher(self):
+        accounts = {self.selected['id']: record(auth_data={'type': 'api_key', 'key': 'synthetic-key'})}
+        with patch.object(helper, 'read_saved_records', return_value=accounts):
+            with self.assertRaisesRegex(RuntimeError, 'Use Codex Switcher directly for API-key accounts') as failure:
                 self.run_switch()
-        current = self.intent()
-        self.assertEqual(current['generation'], old['generation'] + 1)
-        self.assertIsNone(current['workspace_identity'])
-        self.assertFalse(current['saved_selection_verified'])
+        self.assertNotIn('synthetic-key', str(failure.exception))
+        self.assertEqual(self.events, ['list_accounts'])
+        self.assertFalse(self.intent_path.exists())
+        self.reopen.assert_not_called()
 
     def test_reselect_hands_stale_workspace_to_recovery_and_checks_readback(self):
         self.active = self.selected
