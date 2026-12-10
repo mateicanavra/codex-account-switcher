@@ -10,6 +10,10 @@ Switching to a different account force closes Codex and its child processes, inc
 
 The check reports whether the running app server matches the selected account and workspace. A mismatch means the app server is using a different account or workspace. An unknown result means the helper could not get a complete workspace readback, for example because the server is unavailable. Either outcome can follow a successful saved-account change. The workspace check does not restart or switch the managed app server. It checks the shared app server, while the separately running Desktop app is only checked for launch.
 
+An explicit selection or reselection records the latest requested workspace on the target Mac, before the account change or app launch. The helper records when it has verified the saved selection so a failed launch or readback can be diagnosed separately. This record contains an opaque identity fingerprint and operation reference. It carries no credentials and cannot certify the running app server. A preflight creates no selection record.
+
+Each explicit selection supersedes the previous one. Recovery of a committed selection uses its existing operation reference. The recovery owner must recheck the current selection and effective workspace before acting, even if the helper previously verified the saved selection. If the native switch completed but the helper exited before recording that confirmation, recovery requires a fresh match against native selection and authentication.
+
 ## Install on this Mac
 
 You need macOS, Raycast, the Codex desktop app, Python 3, Node.js 22.22.2 or later, and npm. Install [Codex Switcher](https://github.com/Lampese/codex-switcher/releases) with its bundled `codex-web` executable and save at least one account. Tested with Codex Switcher 0.2.20.

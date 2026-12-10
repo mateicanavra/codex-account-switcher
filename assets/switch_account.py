@@ -18,6 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -26,7 +27,9 @@ SCRIPT = '/Users/Shared/Codex Account Switcher/switch-codex-account.py'
 SERVER = '/Applications/Codex Switcher.app/Contents/MacOS/codex-web'
 WORKSPACE_VERIFIED = 'Managed app server workspace verified.'
 WORKSPACE_UNKNOWN = 'Managed app server workspace could not be verified.'
+WORKSPACE_MISMATCH = 'Managed app server workspace differs from the selected account.'
 WRITER_CHECK_TIMEOUT = 8
+SELECTION_STATE_DIR = Path('.local/share/codex-account-switch')
 CONFIG = Path(os.environ.get('CODEX_ACCOUNT_SWITCHER_CONFIG',
                              str(Path.home() / '.config/codex-account-switcher/devices.json')))
 MACHINES = {}
@@ -88,14 +91,54 @@ def verify_target(expected):
 
 @contextlib.contextmanager
 def operation_lock(name):
-    folder = Path.home() / '.local/share/codex-account-switch'
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = Path.home() / SELECTION_STATE_DIR
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = folder.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+        raise RuntimeError('The account switch state directory is not private.')
     with (folder / (name + '.lock')).open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Another account switch is already running. Retry after it finishes.')
         yield
+
+
+def write_selection_intent(path, intent):
+    # Publish only a complete record, even if the helper exits during the write.
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix='.selection-', delete=False) as pending:
+        temporary = Path(pending.name)
+        try:
+            json.dump(intent, pending)
+            pending.write('\n')
+            pending.flush()
+            os.fsync(pending.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def record_selection_intent(path, identity):
+    """Record this explicit selection under the same lock as the native switch."""
+    try:
+        previous = json.loads(path.read_text())
+    except FileNotFoundError:
+        generation = 0
+    except (OSError, ValueError):
+        raise RuntimeError('The saved workspace intent cannot be read. No account changes made.') from None
+    else:
+        generation = previous.get('generation') if isinstance(previous, dict) and previous.get('version') == 1 else None
+        if type(generation) is not int or generation < 1:
+            raise RuntimeError('The saved workspace intent cannot be read. No account changes made.')
+    intent = {'version': 1, 'generation': generation + 1, 'operation_id': os.urandom(16).hex(),
+              'workspace_identity': identity, 'saved_selection_verified': False}
+    write_selection_intent(path, intent)
+    return intent
 
 
 class SwitcherAPI:
@@ -362,7 +405,40 @@ def reopen_codex():
     raise RuntimeError('The account changed, but Codex desktop reopening could not be verified.')
 
 
-def operate(expected, account_id, check_only=False, expect_identity=None, receipt=None):
+def converge_managed_workspace(intent, observe_writer, repair=None):
+    """Verify the writer and hand a proven mismatch to the single recovery owner."""
+    expected = intent['workspace_identity']
+    writer = observe_writer()
+    if not expected or not intent['saved_selection_verified'] or not writer:
+        raise RuntimeError(WORKSPACE_UNKNOWN)
+    if writer == expected:
+        return
+    if repair is None:
+        raise RuntimeError(WORKSPACE_MISMATCH)
+
+    # BUS-28 owns admission, current-generation validation, and once-only effects.
+    # This caller never retries an inconclusive repair or treats its receipt as readback.
+    try:
+        result = repair(dict(intent))
+    except (OSError, EOFError):
+        result = 'indeterminate'
+    if not isinstance(result, str):
+        raise RuntimeError(WORKSPACE_UNKNOWN)
+    if result not in ('verified', 'already-correct'):
+        messages = {
+            'busy': 'The managed app server is busy. Workspace recovery did not run.',
+            'unfenced': 'The managed app server cannot safely pause new work. Workspace recovery did not run.',
+            'superseded': 'A newer account selection superseded this workspace recovery.',
+        }
+        raise RuntimeError(messages.get(result, WORKSPACE_UNKNOWN))
+    writer = observe_writer()
+    if not writer:
+        raise RuntimeError(WORKSPACE_UNKNOWN)
+    if writer != expected:
+        raise RuntimeError(WORKSPACE_MISMATCH)
+
+
+def operate(expected, account_id, check_only=False, expect_identity=None, receipt=None, *, repair=None):
     actual = verify_target(expected)
     label = MACHINES[actual]['name']
     print('Verified target: %s' % label, flush=True)
@@ -377,6 +453,8 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
         if check_only:
             print('Target, HTTP API and account checks passed. No account changes or restart performed.')
             return
+        intent_path = Path.home() / SELECTION_STATE_DIR / 'selection-intent.json'
+        intent = record_selection_intent(intent_path, selected_identity)
         closed = False
         reopened = False
         try:
@@ -394,31 +472,20 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
                         raise RuntimeError('Codex is still running; no switch performed.')
                     time.sleep(0.25)
                 api.request('switch_account', {'accountId': selected['id']})
-                verified = api.request('get_active_account_info')
-                if not verified or verified['id'] != selected['id']:
-                    raise RuntimeError('The requested active account could not be verified.')
-                if selected_identity:
-                    identity = auth_identity(read_saved_records().get(selected['id'], {}))
-                    if not identity or identity['identity'] != selected_identity:
-                        raise RuntimeError('The switched account identity could not be verified.')
-                print('Saved account selection verified.', flush=True)
-            else:
-                print('Requested account is already active.', flush=True)
+            verified = api.request('get_active_account_info')
+            if not verified or verified['id'] != selected['id']:
+                raise RuntimeError('The requested active account could not be verified.')
+            if selected_identity:
+                identity = auth_identity(read_saved_records().get(selected['id'], {}))
+                if not identity or identity['identity'] != selected_identity:
+                    raise RuntimeError('The switched account identity could not be verified.')
+                intent['saved_selection_verified'] = True
+                write_selection_intent(intent_path, intent)
+            print('Saved account selection verified.', flush=True)
             reopen_codex()
             reopened = True
             print('Codex desktop is running on %s.' % label, flush=True)
-            writer_identity = read_writer_identity()
-            current = api.request('get_active_account_info')
-            if not current or current['id'] != selected['id']:
-                raise RuntimeError('Saved account selection changed during workspace verification.')
-            current_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
-            if not selected_identity or not writer_identity or current_record.get('identity') != selected_identity:
-                raise RuntimeError(WORKSPACE_UNKNOWN)
-            if writer_identity != selected_identity:
-                raise RuntimeError('Managed app server workspace differs from the selected account.')
-            print(WORKSPACE_VERIFIED, flush=True)
-            if receipt:
-                print('workspace-receipt=' + receipt, flush=True)
+
         finally:
             if closed and not reopened:
                 try:
@@ -426,6 +493,26 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
                     print('Codex desktop reopened after the failed switch.', flush=True)
                 except Exception:
                     print('Codex desktop could not reopen; open it manually on the target Mac.', file=sys.stderr)
+
+    def observe_writer():
+        with operation_lock('operation'), api_server() as api:
+            writer = read_writer_identity()
+            current = api.request('get_active_account_info')
+            if not current or current['id'] != selected['id']:
+                raise RuntimeError('Saved account selection changed during workspace verification.')
+            current_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
+            if not selected_identity or current_record.get('identity') != selected_identity:
+                raise RuntimeError(WORKSPACE_UNKNOWN)
+            if json.loads(intent_path.read_text()) != intent:
+                raise RuntimeError('The workspace selection intent changed during verification.')
+            if intent['saved_selection_verified'] and writer == selected_identity:
+                print(WORKSPACE_VERIFIED, flush=True)
+                if receipt:
+                    print('workspace-receipt=' + receipt, flush=True)
+            return writer
+
+    # A separate recovery owner must be able to acquire the same operation lock.
+    converge_managed_workspace(intent, observe_writer, repair)
 
 
 def rename_account(expected, account_id, new_name):
