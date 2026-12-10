@@ -33,6 +33,7 @@ RECOVERY_UNRESOLVED = 'Workspace recovery may already have been submitted. Its o
 WRITER_CHECK_TIMEOUT = 8
 SELECTION_STATE_DIR = Path('.local/share/codex-account-switch')
 SELECTION_INTENT = SELECTION_STATE_DIR / 'selection-intent.json'
+RECOVERY_SUBMISSION_MARKER = 'recovery_may_have_submitted'
 CHATGPT_AUTH_TYPES = ('chat_g_p_t', 'chat_gpt', 'chatgpt', 'chat_g_pt')
 CONFIG = Path(os.environ.get('CODEX_ACCOUNT_SWITCHER_CONFIG',
                              str(Path.home() / '.config/codex-account-switcher/devices.json')))
@@ -145,6 +146,10 @@ def record_selection_intent(path, identity):
     return intent
 
 
+def selection_facts(intent):
+    return {key: value for key, value in intent.items() if key != RECOVERY_SUBMISSION_MARKER}
+
+
 def recovery_may_have_submitted(path, expected):
     """Verify the committed selection and read its recovery submission marker."""
     try:
@@ -153,8 +158,8 @@ def recovery_may_have_submitted(path, expected):
         raise RuntimeError('The current workspace selection could not be verified.') from None
     if not isinstance(current, dict):
         raise RuntimeError('The current workspace selection could not be verified.')
-    submitted = current.pop('recovery_may_have_submitted', False)
-    if type(submitted) is not bool or current != expected:
+    submitted = current.get(RECOVERY_SUBMISSION_MARKER, False)
+    if type(submitted) is not bool or selection_facts(current) != selection_facts(expected):
         raise RuntimeError('The workspace selection intent changed during verification.')
     return submitted
 
@@ -168,9 +173,10 @@ def submit_workspace_recovery(intent, repair):
             return 'indeterminate'
         if not intent.get('workspace_identity') or intent.get('saved_selection_verified') is not True:
             return 'unknown'
-        write_selection_intent(path, {**intent, 'recovery_may_have_submitted': True})
+        selection = selection_facts(intent)
+        write_selection_intent(path, {**selection, RECOVERY_SUBMISSION_MARKER: True})
         try:
-            return repair(dict(intent))
+            return repair(selection)
         except (OSError, EOFError):
             return 'indeterminate'
 

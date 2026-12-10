@@ -24,6 +24,8 @@ OBSERVED = 'Observed fixture workspace.'
 def run_fixture_worker(home, mode):
     def observe_writer():
         print(OBSERVED, flush=True)
+        if mode == 'reload-unavailable':
+            return None
         return SELECTED if mode == 'matching' else PREVIOUS
 
     def repair(intent):
@@ -43,7 +45,7 @@ def run_fixture_worker(home, mode):
 
     with patch.object(Path, 'home', return_value=home):
         intent = INTENT
-        if mode == 'newer':
+        if mode in ('reload', 'reload-unavailable', 'newer'):
             intent = json.loads((home / helper.SELECTION_INTENT).read_text())
         try:
             helper.converge_managed_workspace(intent, observe_writer, repair)
@@ -83,7 +85,8 @@ class RecoverySubmissionTests(unittest.TestCase):
         marked = {**INTENT, 'recovery_may_have_submitted': True}
         self.assertEqual(json.loads(self.intent_path.read_text()), marked)
 
-        self.assert_unresolved(self.worker('reconcile'))
+        self.assert_unresolved(self.worker('reload'))
+        self.assert_unresolved(self.worker('reload-unavailable'))
         self.assert_single_dispatch()
         self.assertEqual(json.loads(self.intent_path.read_text()), marked)
 

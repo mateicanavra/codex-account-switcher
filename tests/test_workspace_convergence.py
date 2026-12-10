@@ -112,6 +112,16 @@ class WorkspaceConvergenceTests(unittest.TestCase):
                 helper.converge_managed_workspace(self.intent, lambda: self.previous, self.repair)
         self.repair.assert_not_called()
 
+    def test_caller_marker_does_not_override_the_committed_marker(self):
+        supplied = {**self.intent, helper.RECOVERY_SUBMISSION_MARKER: True}
+        self.assertFalse(helper.recovery_may_have_submitted(self.intent_path, supplied))
+        helper.write_selection_intent(self.intent_path, supplied)
+        supplied[helper.RECOVERY_SUBMISSION_MARKER] = False
+        self.assertTrue(helper.recovery_may_have_submitted(self.intent_path, supplied))
+        helper.write_selection_intent(self.intent_path, {**self.intent, helper.RECOVERY_SUBMISSION_MARKER: 'true'})
+        with self.assertRaises(RuntimeError):
+            helper.recovery_may_have_submitted(self.intent_path, supplied)
+
     def test_superseded_selection_prevents_repair(self):
         observe = Mock(side_effect=RuntimeError('Selection superseded before repair.'))
         with self.assertRaisesRegex(RuntimeError, 'Selection superseded before repair'):
