@@ -1,5 +1,5 @@
 import base64
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -64,6 +64,14 @@ class IdentityTests(unittest.TestCase):
         value['auth_data']['id_token'] = 'not-a-jwt'
         self.assertIsNone(helper.auth_identity(value))
 
+    def test_legacy_chatgpt_type_aliases_match_current_type(self):
+        value = record()
+        expected = helper.auth_identity(value)
+        for spelling in ('chat_gpt', 'chatgpt', 'chat_g_pt'):
+            with self.subTest(spelling=spelling):
+                value['auth_data']['type'] = spelling
+                self.assertEqual(helper.auth_identity(value), expected)
+
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
@@ -114,7 +122,11 @@ class RunningSessionTests(unittest.TestCase):
         self.identity = helper.auth_identity(record())['identity']
         self.api = unittest.mock.Mock()
         self.api.request.side_effect = self.request
+        self.home = Path(self.enter_temp_home())
+        self.intent_path = self.home / helper.SELECTION_STATE_DIR / 'selection-intent.json'
+        self.intent_path.parent.mkdir(parents=True)
         for setting in (
+            patch.object(helper.Path, 'home', return_value=self.home),
             patch.object(helper, 'MACHINES', {'laptop': {'name': 'Test Laptop'}}),
             patch.object(helper, 'verify_target', return_value='laptop'),
             patch.object(helper, 'operation_lock', return_value=nullcontext()),
@@ -129,6 +141,14 @@ class RunningSessionTests(unittest.TestCase):
         read_writer = patch.object(helper, 'read_writer_identity', return_value=self.identity)
         self.read_writer = read_writer.start()
         self.addCleanup(read_writer.stop)
+
+    def enter_temp_home(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return temporary.name
+
+    def intent(self):
+        return json.loads(self.intent_path.read_text())
 
     def request(self, command, payload=None):
         self.events.append(command)
@@ -147,6 +167,7 @@ class RunningSessionTests(unittest.TestCase):
         if command == 'switch_account':
             self.assertFalse(self.running, 'Account credentials must not change while Codex runs.')
             self.assertEqual(payload['accountId'], self.selected['id'])
+            self.assertFalse(self.intent()['saved_selection_verified'])
             self.active = self.selected
             return None
         self.fail('Unexpected API request: ' + command)
@@ -197,6 +218,7 @@ class RunningSessionTests(unittest.TestCase):
         self.assertNotIn('switch_account', self.events)
         self.reopen.assert_not_called()
         self.read_writer.assert_not_called()
+        self.assertFalse(self.intent_path.exists())
 
     def test_already_active_account_does_not_interrupt_running_sessions(self):
         self.active = self.selected
@@ -209,6 +231,9 @@ class RunningSessionTests(unittest.TestCase):
         self.read_writer.assert_called_once_with()
         self.assertIn(helper.WORKSPACE_VERIFIED, stdout)
         self.assertEqual(stdout.splitlines()[-1], 'workspace-receipt=' + receipt)
+        self.assertEqual(self.intent()['workspace_identity'], self.identity)
+        self.assertTrue(self.intent()['saved_selection_verified'])
+        self.assertEqual(self.intent_path.stat().st_mode & 0o777, 0o600)
 
     def test_reselect_detects_workspace_or_user_mismatch_without_switching(self):
         self.active = self.selected
@@ -219,8 +244,109 @@ class RunningSessionTests(unittest.TestCase):
                     helper.operate('laptop', self.selected['id'], receipt='a' * 32)
                 self.assertNotIn(helper.WORKSPACE_VERIFIED, stdout.getvalue())
                 self.assertNotIn('workspace-receipt=', stdout.getvalue())
-        self.assertEqual(self.events, ['list_accounts', 'get_active_account_info', 'get_active_account_info'] * 2)
+        self.assertEqual(self.events, (['list_accounts'] + ['get_active_account_info'] * 3) * 2)
         self.assertTrue(self.running)
+
+    def test_reselection_supersedes_previous_intent_without_claiming_writer_success(self):
+        self.active = self.selected
+        self.run_switch()
+        original = self.intent()
+        self.read_writer.return_value = None
+        with self.assertRaisesRegex(RuntimeError, 'workspace could not be verified'):
+            self.run_switch()
+        current = self.intent()
+        self.assertEqual(current['generation'], original['generation'] + 1)
+        self.assertNotEqual(current['operation_id'], original['operation_id'])
+        self.assertEqual(current['workspace_identity'], original['workspace_identity'])
+        self.assertTrue(current['saved_selection_verified'])
+
+    def test_failed_native_switch_leaves_intent_unverified(self):
+        def request(command, payload=None):
+            if command == 'switch_account':
+                raise RuntimeError('Switch failed')
+            return self.request(command, payload)
+
+        self.api.request.side_effect = request
+        with self.assertRaisesRegex(RuntimeError, 'Switch failed'):
+            self.run_switch()
+        self.assertFalse(self.intent()['saved_selection_verified'])
+        self.read_writer.assert_not_called()
+
+    def test_failed_atomic_write_preserves_previous_intent_and_prevents_new_switch(self):
+        self.active = self.selected
+        self.run_switch()
+        previous = self.intent()
+        self.active = {'id': 'old-session'}
+        self.events.clear()
+        with patch.object(helper.os, 'replace', side_effect=OSError('Write failed')):
+            with self.assertRaisesRegex(OSError, 'Write failed'):
+                self.run_switch()
+        self.assertEqual(self.intent(), previous)
+        self.assertEqual(list(self.intent_path.parent.glob('.selection-*')), [])
+        self.assertNotIn('kill_codex_processes', self.events)
+        self.assertNotIn('switch_account', self.events)
+
+    def test_failed_desktop_launch_keeps_verified_selection_available_for_recovery(self):
+        self.reopen.side_effect = RuntimeError('Desktop launch failed')
+        with self.assertRaisesRegex(RuntimeError, 'Desktop launch failed'), redirect_stderr(io.StringIO()):
+            self.run_switch()
+        self.assertEqual(self.active, self.selected)
+        self.assertTrue(self.intent()['saved_selection_verified'])
+        self.read_writer.assert_not_called()
+
+    def test_unidentifiable_selection_leaves_previous_intent_and_native_state_alone(self):
+        self.active = self.selected
+        self.run_switch()
+        old = self.intent()
+        invalid_records = [{}, {self.selected['id']: record(workspace=None)},
+                           {self.selected['id']: record(auth_data='invalid')}]
+        for active in (self.selected, {'id': 'old-session'}):
+            self.active = active
+            for records in invalid_records:
+                for check_only in (False, True):
+                    with self.subTest(active=active['id'], check_only=check_only, records=records), \
+                         patch.object(helper, 'read_saved_records', return_value=records):
+                        self.events.clear()
+                        self.reopen.reset_mock()
+                        self.read_writer.reset_mock()
+                        repair = unittest.mock.Mock()
+                        with self.assertRaisesRegex(RuntimeError, 'workspace could not be verified'):
+                            self.run_switch(check_only=check_only, repair=repair)
+                        self.assertEqual(self.events, ['list_accounts'])
+                        self.assertEqual(self.intent(), old)
+                        self.assertEqual(self.active, active)
+                        self.reopen.assert_not_called()
+                        self.read_writer.assert_not_called()
+                        repair.assert_not_called()
+
+    def test_api_key_account_is_directed_to_the_native_switcher(self):
+        accounts = {self.selected['id']: record(auth_data={'type': 'api_key', 'key': 'synthetic-key'})}
+        with patch.object(helper, 'read_saved_records', return_value=accounts):
+            with self.assertRaisesRegex(RuntimeError, 'Use Codex Switcher directly for API-key accounts') as failure:
+                self.run_switch()
+        self.assertNotIn('synthetic-key', str(failure.exception))
+        self.assertEqual(self.events, ['list_accounts'])
+        self.assertFalse(self.intent_path.exists())
+        self.reopen.assert_not_called()
+
+    def test_reselect_hands_stale_workspace_to_recovery_and_checks_readback(self):
+        self.active = self.selected
+        self.read_writer.side_effect = [helper.workspace_identity('user-one', 'old-workspace'), self.identity]
+
+        def repair(intent):
+            with helper.operation_lock('operation'):
+                self.assertEqual(intent, self.intent())
+                self.assertEqual(intent['workspace_identity'], self.identity)
+                self.assertTrue(intent['saved_selection_verified'])
+            return 'verified'
+
+        owner = unittest.mock.Mock(side_effect=repair)
+        with patch.object(helper, 'operation_lock', real_operation_lock):
+            self.assertIn(helper.WORKSPACE_VERIFIED, self.run_switch(repair=owner))
+        owner.assert_called_once()
+        self.assertEqual(self.read_writer.call_count, 2)
+        self.assertNotIn('kill_codex_processes', self.events)
+        self.assertNotIn('switch_account', self.events)
 
     def test_changed_saved_selection_cannot_certify_the_previous_request(self):
         self.active = self.selected
@@ -280,7 +406,7 @@ class RunningSessionTests(unittest.TestCase):
                 worker.join(4)
         self.assertFalse(worker.is_alive())
         self.assertEqual(errors, [])
-        self.assertEqual(self.events, ['list_accounts', 'get_active_account_info', 'get_active_account_info'])
+        self.assertEqual(self.events, ['list_accounts'] + ['get_active_account_info'] * 3)
         self.assertIn('workspace-receipt=' + 'a' * 32, stdout.getvalue())
         self.assertNotIn('workspace-receipt=' + 'b' * 32, stdout.getvalue())
 

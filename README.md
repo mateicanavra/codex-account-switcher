@@ -6,9 +6,15 @@ Light and dark icons follow Raycast’s appearance automatically.
 
 Accounts and their names come from Codex Switcher. Add or rename accounts there, then refresh the list in Raycast.
 
+This Raycast command requires a saved ChatGPT account with a verifiable workspace. Use the native Codex Switcher app for API-key accounts.
+
 Switching to a different account force closes Codex and its child processes, including running sessions, before changing the account. Running tasks in those processes are interrupted. Selecting the already active account leaves its running sessions alone and still checks the managed app server.
 
 The check reports whether the running app server matches the selected account and workspace. A mismatch means the app server is using a different account or workspace. An unknown result means the helper could not get a complete workspace readback, for example because the server is unavailable. Either outcome can follow a successful saved-account change. The workspace check does not restart or switch the managed app server. It checks the shared app server, while the separately running Desktop app is only checked for launch.
+
+An explicit selection or reselection records the latest requested workspace on the target Mac, before the account change or app launch. The helper records when it has verified the saved selection so a failed launch or readback can be diagnosed separately. This record contains an opaque identity fingerprint and operation reference. It carries no credentials and cannot certify the running app server. A preflight creates no selection record.
+
+Each explicit selection supersedes the previous one. Recovery of a committed selection uses its existing operation reference. The recovery owner must recheck the current selection and effective workspace before acting, even if the helper previously verified the saved selection. If the native switch completed but the helper exited before recording that confirmation, recovery requires a fresh match against native selection and authentication.
 
 ## Install on this Mac
 
