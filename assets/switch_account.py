@@ -29,8 +29,11 @@ SERVER = '/Applications/Codex Switcher.app/Contents/MacOS/codex-web'
 WORKSPACE_VERIFIED = 'Managed app server workspace verified.'
 WORKSPACE_UNKNOWN = 'Managed app server workspace could not be verified.'
 WORKSPACE_MISMATCH = 'Managed app server workspace differs from the selected account.'
+RECOVERY_UNRESOLVED = 'Workspace recovery may already have been submitted. Its outcome is unverified.'
 WRITER_CHECK_TIMEOUT = 8
 SELECTION_STATE_DIR = Path('.local/share/codex-account-switch')
+SELECTION_INTENT = SELECTION_STATE_DIR / 'selection-intent.json'
+RECOVERY_SUBMISSION_MARKER = 'recovery_may_have_submitted'
 CHATGPT_AUTH_TYPES = ('chat_g_p_t', 'chat_gpt', 'chatgpt', 'chat_g_pt')
 CONFIG = Path(os.environ.get('CODEX_ACCOUNT_SWITCHER_CONFIG',
                              str(Path.home() / '.config/codex-account-switcher/devices.json')))
@@ -141,6 +144,41 @@ def record_selection_intent(path, identity):
               'workspace_identity': identity, 'saved_selection_verified': False}
     write_selection_intent(path, intent)
     return intent
+
+
+def selection_facts(intent):
+    return {key: value for key, value in intent.items() if key != RECOVERY_SUBMISSION_MARKER}
+
+
+def recovery_may_have_submitted(path, expected):
+    """Verify the committed selection and read its recovery submission marker."""
+    try:
+        current = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise RuntimeError('The current workspace selection could not be verified.') from None
+    if not isinstance(current, dict):
+        raise RuntimeError('The current workspace selection could not be verified.')
+    submitted = current.get(RECOVERY_SUBMISSION_MARKER, False)
+    if type(submitted) is not bool or selection_facts(current) != selection_facts(expected):
+        raise RuntimeError('The workspace selection intent changed during verification.')
+    return submitted
+
+
+def submit_workspace_recovery(intent, repair):
+    # Keep the host lock through submission. The recovery callback must perform
+    # its native admission checks under this lock without acquiring it again.
+    with operation_lock('operation'):
+        path = Path.home() / SELECTION_INTENT
+        if recovery_may_have_submitted(path, intent):
+            return 'indeterminate'
+        if not intent.get('workspace_identity') or intent.get('saved_selection_verified') is not True:
+            return 'unknown'
+        selection = selection_facts(intent)
+        write_selection_intent(path, {**selection, RECOVERY_SUBMISSION_MARKER: True})
+        try:
+            return repair(selection)
+        except (OSError, EOFError):
+            return 'indeterminate'
 
 
 class SwitcherAPI:
@@ -475,33 +513,35 @@ def converge_managed_workspace(intent, observe_writer, repair=None):
     """Verify the writer and hand a proven mismatch to the single recovery owner."""
     expected = intent['workspace_identity']
     writer = observe_writer()
-    if not expected or not intent['saved_selection_verified'] or not writer:
+    if not expected or not intent['saved_selection_verified']:
+        raise RuntimeError(WORKSPACE_UNKNOWN)
+    if not writer:
+        if repair is not None:
+            with operation_lock('operation'):
+                path = Path.home() / SELECTION_INTENT
+                if recovery_may_have_submitted(path, intent):
+                    raise RuntimeError(RECOVERY_UNRESOLVED)
         raise RuntimeError(WORKSPACE_UNKNOWN)
     if writer == expected:
         return
     if repair is None:
         raise RuntimeError(WORKSPACE_MISMATCH)
 
-    # BUS-28 owns admission, current-generation validation, and once-only effects.
-    # This caller never retries an inconclusive repair or treats its receipt as readback.
-    try:
-        result = repair(dict(intent))
-    except (OSError, EOFError):
-        result = 'indeterminate'
+    result = submit_workspace_recovery(intent, repair)
     if not isinstance(result, str):
-        raise RuntimeError(WORKSPACE_UNKNOWN)
+        raise RuntimeError(RECOVERY_UNRESOLVED)
     if result not in ('verified', 'already-correct'):
         messages = {
             'busy': 'The managed app server is busy. Workspace recovery did not run.',
             'unfenced': 'The managed app server cannot safely pause new work. Workspace recovery did not run.',
             'superseded': 'A newer account selection superseded this workspace recovery.',
         }
-        raise RuntimeError(messages.get(result, WORKSPACE_UNKNOWN))
+        raise RuntimeError(messages.get(result, RECOVERY_UNRESOLVED))
     writer = observe_writer()
     if not writer:
-        raise RuntimeError(WORKSPACE_UNKNOWN)
+        raise RuntimeError(RECOVERY_UNRESOLVED)
     if writer != expected:
-        raise RuntimeError(WORKSPACE_MISMATCH)
+        raise RuntimeError(WORKSPACE_MISMATCH + ' ' + RECOVERY_UNRESOLVED)
 
 
 def operate(expected, account_id, check_only=False, expect_identity=None, receipt=None, *, repair=None):
@@ -525,7 +565,7 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
         if check_only:
             print('Target, HTTP API and account checks passed. No account changes or restart performed.')
             return
-        intent_path = Path.home() / SELECTION_STATE_DIR / 'selection-intent.json'
+        intent_path = Path.home() / SELECTION_INTENT
         intent = record_selection_intent(intent_path, selected_identity)
         closed = False
         reopened = False
@@ -574,15 +614,14 @@ def operate(expected, account_id, check_only=False, expect_identity=None, receip
             current_record = auth_identity(read_saved_records().get(selected['id'], {})) or {}
             if current_record.get('identity') != selected_identity:
                 raise RuntimeError(WORKSPACE_UNKNOWN)
-            if json.loads(intent_path.read_text()) != intent:
-                raise RuntimeError('The workspace selection intent changed during verification.')
+            recovery_may_have_submitted(intent_path, intent)
             if intent['saved_selection_verified'] and writer == selected_identity:
                 print(WORKSPACE_VERIFIED, flush=True)
                 if receipt:
                     print('workspace-receipt=' + receipt, flush=True)
             return writer
 
-    # A separate recovery owner must be able to acquire the same operation lock.
+    # Release the selection lock before observation or recovery takes it.
     converge_managed_workspace(intent, observe_writer, repair)
 
 

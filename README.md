@@ -18,6 +18,8 @@ An explicit selection or reselection records the latest requested workspace on t
 
 Each explicit selection supersedes the previous one. Recovery of a committed selection uses its existing operation reference. The recovery owner must recheck the current selection and effective workspace before acting, even if the helper previously verified the saved selection. If the native switch completed but the helper exited before recording that confirmation, recovery requires a fresh match against native selection and authentication.
 
+Before submitting recovery, the helper marks the current selection under its per-Mac lock. Another invocation can verify that selection’s workspace, while the same recovery operation cannot submit again. A crash after marking may leave the result unverified even if the recovery command did not run.
+
 ## Install on this Mac
 
 You need macOS, Raycast, the Codex desktop app, Python 3, Node.js 22.22.2 or later, and npm. Install [Codex Switcher](https://github.com/Lampese/codex-switcher/releases) with its bundled `codex-web` executable and save at least one account. Tested with Codex Switcher 0.2.20.
