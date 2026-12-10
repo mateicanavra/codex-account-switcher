@@ -5,6 +5,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -336,7 +337,9 @@ def read_writer_identity():
     """Read the effective ChatGPT route of the running shared app server."""
     # The Switcher writes to the default Codex home. Query that same home's socket.
     try:
-        path = (Path.home() / '.codex/app-server-control/app-server-control.sock').resolve(strict=True)
+        home = Path.home() / '.codex'
+        alias = home / 'app-server-control/app-server-control.sock'
+        path = alias.resolve(strict=True)
         endpoint, parent = path.stat(), path.parent.stat()
         if (not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != os.geteuid()
                 or parent.st_uid != os.geteuid() or parent.st_mode & 0o022):
@@ -345,6 +348,7 @@ def read_writer_identity():
             connection = AppServerConnection(channel, time.monotonic() + WRITER_CHECK_TIMEOUT)
             connection.set_timeout()
             channel.connect(str(path))
+            managed_peer = managed_peer_identity(channel, home)
             connection.upgrade()
             connection.send({'id': 1, 'method': 'initialize',
                              'params': {'clientInfo': {'name': 'codex-account-switcher', 'version': '1'},
@@ -353,12 +357,73 @@ def read_writer_identity():
             connection.send({'method': 'initialized'})
             connection.send({'id': 2, 'method': 'account/read', 'params': {'refreshToken': False}})
             account = connection.reply(2)
+            if (managed_peer_identity(channel, home) != managed_peer
+                    or alias.resolve(strict=True) != path
+                    or not os.path.samestat(endpoint, path.stat())):
+                return None
             if (account.get('account') or {}).get('type') != 'chatgpt':
                 return None
             routing = account.get('workspaceRouting') or {}
             return workspace_identity(account.get('userId'), routing.get('chatgptAccountId'))
     except (OSError, EOFError, ValueError, KeyError, AttributeError, RuntimeError):
         return None
+
+
+def darwin_process_identity(pid):
+    # Darwin proc_info.h: PROC_PIDTBSDINFO, PROC_PIDUNIQIDENTIFIERINFO.
+    # The buffers and offsets match the macOS 64-bit ABI used by Codex's PID backend.
+    kernel = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    bsd = ctypes.create_string_buffer(136)
+    first = ctypes.create_string_buffer(56)
+    last = ctypes.create_string_buffer(56)
+    path = ctypes.create_string_buffer(4096)
+    boot = ctypes.create_string_buffer(37)
+    boot_size = ctypes.c_size_t(len(boot))
+    if (kernel.proc_pidinfo(pid, 17, ctypes.c_uint64(1), first, len(first)) != len(first)
+            or kernel.proc_pidinfo(pid, 3, ctypes.c_uint64(1), bsd, len(bsd)) != len(bsd)
+            or kernel.proc_pidpath(pid, path, len(path)) <= 0
+            or kernel.proc_pidinfo(pid, 17, ctypes.c_uint64(1), last, len(last)) != len(last)
+            or first.raw != last.raw
+            or kernel.sysctlbyname(b'kern.bootsessionuuid', boot, ctypes.byref(boot_size), None, 0) != 0):
+        raise OSError('Could not identify the connected process')
+    # pbi_status, pbi_pid and pbi_uid occupy words 1, 3 and 5.
+    status, found_pid, uid = (struct.unpack_from('=I', bsd, offset)[0] for offset in (4, 12, 20))
+    if status == 5 or found_pid != pid:
+        raise OSError('The connected process is no longer running')
+    start_seconds, start_microseconds = struct.unpack_from('=QQ', bsd, 120)
+    identity = {'bootId': boot.value.decode(), 'uniqueId': struct.unpack_from('=Q', first, 16)[0],
+                'startSeconds': start_seconds, 'startMicroseconds': start_microseconds}
+    return uid, Path(os.fsdecode(path.value)).resolve(strict=True), identity
+
+
+def managed_peer_identity(channel, home):
+    if sys.platform != 'darwin':
+        raise ValueError('Managed app-server socket ownership is unsupported')
+    # Darwin sys/un.h: SOL_LOCAL=0, LOCAL_PEERPID=2. Ask the connected socket.
+    peer = channel.getsockopt(0, 2, 4)
+    if len(peer) != 4:
+        raise ValueError('The connected process ID is malformed')
+    pid = struct.unpack('=i', peer)[0]
+    if pid <= 0:
+        raise ValueError('The connected process ID is unavailable')
+    state = home / 'app-server-daemon'
+    state_info = state.lstat()
+    if not stat.S_ISDIR(state_info.st_mode) or state_info.st_uid != os.geteuid() or state_info.st_mode & 0o022:
+        raise ValueError('The managed app-server state directory is untrusted')
+    record = state / 'daemon.pid'
+    with os.fdopen(os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or info.st_size > 8192):
+            raise ValueError('The native PID record is untrusted')
+        saved = json.loads(stream.read(8193))
+    expected = home / 'packages/app-server-daemon/current/bin/codex'
+    uid, executable, identity = darwin_process_identity(pid)
+    if (not isinstance(saved, dict) or uid != os.geteuid()
+            or type(saved.get('pid')) is not int or saved['pid'] != pid or saved.get('processIdentity') != identity
+            or executable != expected.resolve(strict=True)):
+        raise ValueError('The socket peer does not match the managed app-server process')
+    return pid, executable, identity, info.st_dev, info.st_ino
 
 
 def list_accounts(expected):
