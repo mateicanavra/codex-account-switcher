@@ -334,10 +334,12 @@ class RunningSessionTests(unittest.TestCase):
         self.read_writer.side_effect = [helper.workspace_identity('user-one', 'old-workspace'), self.identity]
 
         def repair(intent):
-            with helper.operation_lock('operation'):
-                self.assertEqual(intent, self.intent())
-                self.assertEqual(intent['workspace_identity'], self.identity)
-                self.assertTrue(intent['saved_selection_verified'])
+            self.assertEqual({**intent, 'recovery_may_have_submitted': True}, self.intent())
+            self.assertEqual(intent['workspace_identity'], self.identity)
+            self.assertTrue(intent['saved_selection_verified'])
+            with self.assertRaisesRegex(RuntimeError, 'Another account switch is already running'):
+                with helper.operation_lock('operation'):
+                    self.fail('Repair did not hold the operation lock')
             return 'verified'
 
         owner = unittest.mock.Mock(side_effect=repair)
